@@ -15,7 +15,7 @@ plugins=(
 fail=()
 
 parentdir=$HOME/.local/share/zsh
-mkdir -p $parentdir || { print "Creating $parentdir failed" >&2; exit 1 }
+mkdir -p $parentdir || { print "Creating $parentdir failed" >&2; exit 1; }
 
 for plugin in $plugins; do
   dirname=${plugin:t}
