@@ -1,0 +1,172 @@
+#!/usr/bin/zsh
+# devl: open a project in its own tmux session, or return to it if it's already open.
+
+usage() {
+  cat <<'HELP'
+Usage: devl [-b <command>] [directory]
+
+Opens the directory in a tmux session with an editor, terminals, and lazygit
+if it's a git repo. Without a directory, pick one with fzf.
+
+Options:
+  -b, --big-brother <command>  let a coding agent watch over the editor,
+                               e.g. -b opencode (only applies to new sessions)
+  -h, --help                   show this help
+HELP
+}
+
+die() {
+  print -r "devl: $1" >&2
+  exit 1
+}
+
+### Projects ###
+
+# Directories known to zoxide, most used first.
+pick_project() {
+  zoxide query --list --exclude "$HOME" |
+    fzf --scheme=path --prompt='Project> ' --preview='eza --tree --level=1 --color=always {}'
+}
+
+is_git_repo() {
+  git -C "$1" rev-parse --show-toplevel &> /dev/null
+}
+
+### Layout ###
+# Everything is created in the background (-d), so the editor keeps the focus.
+
+# Type the command into the pane's shell, so quitting it leaves a usable shell.
+run_in_pane() {
+  local pane=$1 cmd=$2
+  tmux send-keys -t "$pane" "$cmd" C-m
+}
+
+# Prints the ID of the new window's pane.
+new_window() {
+  local session=$1 name=$2 dir=$3
+  tmux new-window -d -t "$session:" -n "$name" -c "$dir" -P -F '#{pane_id}'
+}
+
+# Prints the ID of the new pane. Extra arguments go to split-window.
+split_right() {
+  local pane=$1 dir=$2
+  tmux split-window -d -h -t "$pane" -c "$dir" -P -F '#{pane_id}' "${@:3}"
+}
+
+# The editor window already exists, because a session always starts with one.
+setup_editor() {
+  local session=$1 dir=$2 bigbro=$3
+  local editor_pane bigbro_pane
+
+  editor_pane=$(tmux display-message -p -t "$session:" '#{pane_id}')
+  run_in_pane "$editor_pane" "$EDITOR ."
+
+  if [[ -n $bigbro ]]; then
+    bigbro_pane=$(split_right "$editor_pane" "$dir" -l 25%)
+    run_in_pane "$bigbro_pane" "$bigbro"
+  fi
+}
+
+setup_terminal() {
+  local session=$1 dir=$2
+  local terminal_pane
+
+  terminal_pane=$(new_window "$session" terminal "$dir")
+  split_right "$terminal_pane" "$dir" > /dev/null
+}
+
+setup_lazygit() {
+  local session=$1 dir=$2
+  run_in_pane "$(new_window "$session" lazygit "$dir")" lazygit
+}
+
+### Sessions ###
+
+# Sessions are matched by the directory stored in @devl_dir, not by name,
+# so ~/work/api and ~/personal/api don't get mixed up.
+find_session() {
+  local dir=$1
+  local session session_dir
+
+  tmux list-sessions -F '#{session_id} #{@devl_dir}' 2> /dev/null |
+    while read -r session session_dir; do
+      [[ $session_dir == "$dir" ]] && print -r -- "$session" && return
+    done
+  return 1
+}
+
+# The directory's name, or its whole path if that name is taken.
+session_name() {
+  local dir=$1
+  local name=${${dir:t}//[.:]/_}    # tmux doesn't allow . and : in names
+
+  if tmux has-session -t "=$name" 2> /dev/null; then
+    name=${${dir/#$HOME/\~}//[.:]/_}
+  fi
+  print -r -- "$name"
+}
+
+# Prints the ID of the new session.
+create_session() {
+  local dir=$1 bigbro=$2
+  local session
+
+  # Start at the terminal's size (-x/-y), or the splits lose their proportions on attach.
+  session=$(tmux new-session -d -s "$(session_name "$dir")" -n editor -c "$dir" \
+    -x - -y - -P -F '#{session_id}') || return
+  tmux set-option -t "$session" @devl_dir "$dir"
+
+  setup_editor "$session" "$dir" "$bigbro"
+  setup_terminal "$session" "$dir"
+  is_git_repo "$dir" && setup_lazygit "$session" "$dir"
+
+  print -r -- "$session"
+}
+
+go_to_session() {
+  if [[ -n $TMUX ]]; then
+    tmux switch-client -t "$1"
+  else
+    tmux attach-session -t "$1"
+  fi
+}
+
+### Main ###
+
+project_dir=""
+bigbro=""
+
+while (( $# )); do
+  case $1 in
+    -h | --help)
+      usage
+      exit
+      ;;
+    -b | --big-brother)
+      [[ -n $2 ]] || die "$1 needs a command, e.g. $1 opencode"
+      bigbro=$2
+      shift 2
+      ;;
+    -*)
+      die "unknown option: $1 (see devl --help)"
+      ;;
+    *)
+      [[ -z $project_dir ]] || die "only one directory at a time, please"
+      project_dir=$1
+      shift
+      ;;
+  esac
+done
+
+[[ -n $project_dir ]] || project_dir=$(pick_project) || exit
+[[ -d $project_dir ]] || die "not a directory: $project_dir"
+project_dir=${project_dir:A}    # absolute, with symlinks resolved
+[[ $project_dir != "${HOME:A}" ]] || die "the home directory is not a project"
+
+zoxide add "$project_dir"    # so the picker also learns projects opened by path
+
+session=$(find_session "$project_dir") ||
+  session=$(create_session "$project_dir" "$bigbro") ||
+  die "could not create a session for $project_dir"
+
+go_to_session "$session"
