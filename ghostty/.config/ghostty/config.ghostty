@@ -1,5 +1,5 @@
 theme = Catppuccin Mocha
-background-opacity = 0.75
+background-opacity = 0.80
 background-blur = true
 custom-shader = shaders/stars.glsl
 custom-shader-animation = always
